@@ -11,15 +11,17 @@ Usage:
     c3dl.py -c 38c3 -o ~/videos       # Custom output directory
     c3dl.py -c 39c3 --once            # Run once, don't loop
     c3dl.py -c 39c3 --releases-only   # Only download releases
+    c3dl.py -c 39c3 --ntfy https://ntfy.sh/my-topic   # Push notification for new files
 """
 
 import argparse
 import difflib
+import os
 import re
 import shutil
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
@@ -66,6 +68,9 @@ class Config:
     quality: str = "hd"
     wait_time: int = 120
     retries: int = 0
+    ntfy_url: Optional[str] = None
+    ntfy_token: Optional[str] = None
+    new_files: list = field(default_factory=list)
 
     # Quality presets: (feed_name, file_extension, description)
     QUALITY_PRESETS = {
@@ -440,6 +445,34 @@ def download_file(url: str, output_path: Path, description: str, expected_size: 
     return False
 
 
+def notify(config: Config, title: str, message: str, tags: str = "tv") -> None:
+    """Send a push notification via ntfy (no-op without --ntfy). Never raises."""
+    if not config.ntfy_url:
+        return
+    headers = {"Title": title.encode("utf-8"), "Tags": tags}
+    if config.ntfy_token:
+        headers["Authorization"] = f"Bearer {config.ntfy_token}"
+    try:
+        r = requests.post(config.ntfy_url, data=message.encode("utf-8"), headers=headers, timeout=15)
+        r.raise_for_status()
+    except Exception as e:
+        print(f"{Colors.YELLOW}⚠ ntfy notification failed: {e}{Colors.RESET}")
+
+
+def notify_new_files(config: Config) -> None:
+    """Send one summary notification for all files downloaded in this cycle."""
+    if not config.new_files:
+        return
+    items = config.new_files
+    config.new_files = []
+    kinds = sorted({k for k, _ in items})
+    title = f"{config.congress}: {len(items)} new {'file' if len(items) == 1 else 'files'} ({', '.join(kinds)})"
+    lines = [f"• {t}" for _, t in items[:20]]
+    if len(items) > 20:
+        lines.append(f"… and {len(items) - 20} more")
+    notify(config, title, "\n".join(lines))
+
+
 def download_releases(config: Config) -> int:
     """
     Download finalized releases from media.ccc.de podcast feed
@@ -554,6 +587,7 @@ def download_releases(config: Config) -> int:
 
             if download_file(dl['url'], dl['output_path'], dl['filename'], dl['size'], config.retries + 1):
                 downloaded += 1
+                config.new_files.append(("release", dl['title']))
 
     except Exception as e:
         print(f"{Colors.RED}Error fetching releases: {e}{Colors.RESET}")
@@ -646,6 +680,7 @@ def download_relive(config: Config) -> int:
             video_url = f"{config.relive_cdn_base}/{dl['relive_id']}/muxed.mp4"
             if download_file(video_url, dl['output_path'], dl['filename'], 0, config.retries + 1):
                 downloaded += 1
+                config.new_files.append(("relive", dl['title']))
 
     except Exception as e:
         print(f"{Colors.RED}Error fetching relive streams: {e}{Colors.RESET}")
@@ -738,6 +773,11 @@ Examples:
   %(prog)s -c 38c3 -o ~/videos        Download 38c3 to ~/videos/38c3/
   %(prog)s -c 39c3 --once             Run once and exit
   %(prog)s -c 39c3 --releases-only    Skip relive streams
+  %(prog)s -c 39c3 --ntfy https://ntfy.sh/my-topic
+                                      Push notification after each cycle with new files
+
+ntfy access token (for protected servers): environment variable NTFY_TOKEN
+or --ntfy-token-file FILE (keeps the token out of the process list).
 
 Quality presets:
   hd       1080p MP4 (default, ~1-3 GB/talk)
@@ -824,6 +864,26 @@ Note: Quality setting only applies to releases. Relive streams are always MP4.
     )
 
     parser.add_argument(
+        "--ntfy",
+        metavar="URL",
+        default=os.environ.get("C3DL_NTFY_URL"),
+        help="ntfy topic URL for push notifications on new downloads (env: C3DL_NTFY_URL)"
+    )
+
+    parser.add_argument(
+        "--ntfy-token-file",
+        type=Path,
+        metavar="FILE",
+        help="File containing the ntfy access token (default: env NTFY_TOKEN)"
+    )
+
+    parser.add_argument(
+        "--ntfy-test",
+        action="store_true",
+        help="Send a test notification and exit"
+    )
+
+    parser.add_argument(
         "-r", "--retries",
         type=int,
         default=0,
@@ -864,6 +924,9 @@ def run_download_cycle(config: Config, args: argparse.Namespace) -> int:
             if cleaned:
                 print(f"{Colors.GREEN}Cleaned up {cleaned} relive duplicate(s){Colors.RESET}")
 
+    if not args.dry_run:
+        notify_new_files(config)
+    config.new_files = []
     return total
 
 
@@ -880,7 +943,25 @@ def main():
         quality=args.quality,
         wait_time=args.wait_time,
         retries=args.retries,
+        ntfy_url=args.ntfy,
     )
+    if args.ntfy:
+        token = os.environ.get("NTFY_TOKEN")
+        if args.ntfy_token_file:
+            try:
+                token = args.ntfy_token_file.expanduser().read_text().strip()
+            except OSError as e:
+                print(f"{Colors.RED}Error reading ntfy token file: {e}{Colors.RESET}")
+                sys.exit(1)
+        config.ntfy_token = token or None
+    elif args.ntfy_test:
+        print(f"{Colors.RED}Error: --ntfy-test needs --ntfy URL (or C3DL_NTFY_URL){Colors.RESET}")
+        sys.exit(1)
+
+    if args.ntfy_test:
+        notify(config, f"{config.congress}: c3dl test", "Test notification from c3dl", "white_check_mark")
+        print("Test notification sent (check your ntfy app).")
+        return
 
     print(f"{Colors.BOLD}{Colors.CYAN}c3dl{Colors.RESET} - CCC Media Downloader")
     print(f"{Colors.BOLD}Congress:{Colors.RESET}   {config.congress}")
@@ -889,6 +970,8 @@ def main():
     print(f"{Colors.DIM}Relive:     {config.relive_dir}{Colors.RESET}")
     print(f"{Colors.DIM}Releases:   {config.releases_dir}{Colors.RESET}")
     print(f"{Colors.DIM}Feed:       {config.releases_rss_url}{Colors.RESET}")
+    if config.ntfy_url:
+        print(f"{Colors.DIM}ntfy:       {config.ntfy_url}{' (with token)' if config.ntfy_token else ''}{Colors.RESET}")
     print()
 
     if args.dry_run:

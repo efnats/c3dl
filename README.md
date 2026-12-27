@@ -47,6 +47,9 @@ sudo chmod +x /usr/local/bin/c3dl
 
 # Longer wait time between checks (5 minutes)
 ./c3dl.py -c 39c3 -w 300
+
+# Push notification via ntfy when new files arrive
+./c3dl.py -c 39c3 --ntfy https://ntfy.sh/my-c3dl-topic
 ```
 
 ## Options
@@ -65,6 +68,9 @@ sudo chmod +x /usr/local/bin/c3dl
 | `--no-color` | Disable colored output |
 | `--no-cleanup` | Disable automatic cleanup (relives, duplicates) |
 | `--clean-partial` | Remove all partial downloads and exit |
+| `--ntfy URL` | ntfy topic URL for push notifications on new downloads (env: `C3DL_NTFY_URL`) |
+| `--ntfy-token-file FILE` | File with the ntfy access token for protected servers (default: env `NTFY_TOKEN`) |
+| `--ntfy-test` | Send a test notification and exit |
 
 ## Quality Presets
 
@@ -89,6 +95,24 @@ sudo chmod +x /usr/local/bin/c3dl
         ├── talk_title_1.mp4
         └── talk_title_2.mp4
 ```
+
+## Push notifications (ntfy)
+
+c3dl can notify you via [ntfy](https://ntfy.sh) when new talks have been downloaded. After every cycle that downloaded something, it sends **one** summary notification (e.g. `39c3: 3 new files (release, relive)`) listing up to 20 talk titles. Cycles without new files stay silent, and a failed notification only prints a warning, downloads continue.
+
+```bash
+# Public ntfy.sh topic (pick a hard-to-guess name)
+./c3dl.py -c 39c3 --ntfy https://ntfy.sh/my-c3dl-topic
+
+# Self-hosted server with access control: keep the token in a file
+echo "tk_..." > ~/.config/c3dl/ntfy-token && chmod 600 ~/.config/c3dl/ntfy-token
+./c3dl.py -c 39c3 --ntfy https://ntfy.example.org/c3dl --ntfy-token-file ~/.config/c3dl/ntfy-token
+
+# Check the setup (works while another instance is running)
+./c3dl.py -c 39c3 --ntfy https://ntfy.example.org/c3dl --ntfy-token-file ~/.config/c3dl/ntfy-token --ntfy-test
+```
+
+The token can also be passed via the environment variable `NTFY_TOKEN`. It is deliberately not accepted as a command-line argument, so it does not show up in the process list or shell history.
 
 ## Running as systemd service
 
@@ -137,6 +161,7 @@ sudo journalctl -fu c3dl
 - Colors are disabled automatically when output is piped (or use `--no-color`)
 - Use `--clean-partial` to remove all `.part` files and start fresh
 - Use `--no-cleanup` to disable automatic cleanup of relives and duplicates
+- **Notifications**: Use `--ntfy URL` to get one push notification per cycle with the newly downloaded talks (not sent in `--dry-run` mode)
 
 ## License
 
