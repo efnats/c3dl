@@ -773,6 +773,7 @@ Examples:
   %(prog)s -c 38c3 -o ~/videos        Download 38c3 to ~/videos/38c3/
   %(prog)s -c 39c3 --once             Run once and exit
   %(prog)s -c 39c3 --releases-only    Skip relive streams
+  %(prog)s -c 39c3 --no-clear         Keep the output of earlier checks on screen
   %(prog)s -c 39c3 --ntfy https://ntfy.sh/my-topic
                                       Push notification after each cycle with new files
 
@@ -864,6 +865,12 @@ Note: Quality setting only applies to releases. Relive streams are always MP4.
     )
 
     parser.add_argument(
+        "--no-clear",
+        action="store_true",
+        help="Loop mode: don't clear the screen before each check"
+    )
+
+    parser.add_argument(
         "--ntfy",
         metavar="URL",
         default=os.environ.get("C3DL_NTFY_URL"),
@@ -930,6 +937,26 @@ def run_download_cycle(config: Config, args: argparse.Namespace) -> int:
     return total
 
 
+def print_header(config: Config):
+    """Print the configuration header"""
+    print(f"{Colors.BOLD}{Colors.CYAN}c3dl{Colors.RESET} - CCC Media Downloader")
+    print(f"{Colors.BOLD}Congress:{Colors.RESET}   {config.congress}")
+    print(f"{Colors.BOLD}Quality:{Colors.RESET}    {config.quality_description}")
+    print(f"{Colors.BOLD}Output:{Colors.RESET}     {config.base_dir}")
+    print(f"{Colors.DIM}Relive:     {config.relive_dir}{Colors.RESET}")
+    print(f"{Colors.DIM}Releases:   {config.releases_dir}{Colors.RESET}")
+    print(f"{Colors.DIM}Feed:       {config.releases_rss_url}{Colors.RESET}")
+    if config.ntfy_url:
+        print(f"{Colors.DIM}ntfy:       {config.ntfy_url}{' (with token)' if config.ntfy_token else ''}{Colors.RESET}")
+    print()
+
+
+def clear_screen():
+    """Clear the terminal (only when writing to a terminal)"""
+    if sys.stdout.isatty():
+        print("\033[H\033[2J\033[3J", end="", flush=True)
+
+
 def main():
     args = parse_args()
 
@@ -963,16 +990,7 @@ def main():
         print("Test notification sent (check your ntfy app).")
         return
 
-    print(f"{Colors.BOLD}{Colors.CYAN}c3dl{Colors.RESET} - CCC Media Downloader")
-    print(f"{Colors.BOLD}Congress:{Colors.RESET}   {config.congress}")
-    print(f"{Colors.BOLD}Quality:{Colors.RESET}    {config.quality_description}")
-    print(f"{Colors.BOLD}Output:{Colors.RESET}     {config.base_dir}")
-    print(f"{Colors.DIM}Relive:     {config.relive_dir}{Colors.RESET}")
-    print(f"{Colors.DIM}Releases:   {config.releases_dir}{Colors.RESET}")
-    print(f"{Colors.DIM}Feed:       {config.releases_rss_url}{Colors.RESET}")
-    if config.ntfy_url:
-        print(f"{Colors.DIM}ntfy:       {config.ntfy_url}{' (with token)' if config.ntfy_token else ''}{Colors.RESET}")
-    print()
+    print_header(config)
 
     if args.dry_run:
         print(f"{Colors.YELLOW}DRY RUN - no files will be downloaded{Colors.RESET}")
@@ -1017,8 +1035,14 @@ def main():
             # Loop mode
             print(f"{Colors.DIM}Running in loop mode (Ctrl+C to stop){Colors.RESET}")
 
+            first = True
             while True:
                 try:
+                    if not first and not args.no_clear and sys.stdout.isatty():
+                        clear_screen()
+                        print_header(config)
+                    first = False
+                    print(f"{Colors.DIM}Check started {time.strftime('%Y-%m-%d %H:%M:%S')}{Colors.RESET}")
                     run_download_cycle(config, args)
                     print_stats(config)
 

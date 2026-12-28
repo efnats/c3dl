@@ -68,6 +68,7 @@ sudo chmod +x /usr/local/bin/c3dl
 | `--no-color` | Disable colored output |
 | `--no-cleanup` | Disable automatic cleanup (relives, duplicates) |
 | `--clean-partial` | Remove all partial downloads and exit |
+| `--no-clear` | Loop mode: keep earlier output instead of clearing the screen before each check |
 | `--ntfy URL` | ntfy topic URL for push notifications on new downloads (env: `C3DL_NTFY_URL`) |
 | `--ntfy-token-file FILE` | File with the ntfy access token for protected servers (default: env `NTFY_TOKEN`) |
 | `--ntfy-test` | Send a test notification and exit |
@@ -159,6 +160,7 @@ sudo journalctl -fu c3dl
 - **Retry support**: Use `-r N` to retry failed downloads N times with exponential backoff
 - File sizes are verified against the feed – incomplete files are re-downloaded automatically
 - Colors are disabled automatically when output is piped (or use `--no-color`)
+- In loop mode the screen is cleared before each check (only on a terminal); use `--no-clear` to keep the history
 - Use `--clean-partial` to remove all `.part` files and start fresh
 - Use `--no-cleanup` to disable automatic cleanup of relives and duplicates
 - **Notifications**: Use `--ntfy URL` to get one push notification per cycle with the newly downloaded talks (not sent in `--dry-run` mode)
