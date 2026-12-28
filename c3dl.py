@@ -1035,14 +1035,12 @@ def main():
             # Loop mode
             print(f"{Colors.DIM}Running in loop mode (Ctrl+C to stop){Colors.RESET}")
 
-            first = True
             while True:
                 try:
-                    if not first and not args.no_clear and sys.stdout.isatty():
+                    if not args.no_clear and sys.stdout.isatty():
                         clear_screen()
                         print_header(config)
-                    first = False
-                    print(f"{Colors.DIM}Check started {time.strftime('%Y-%m-%d %H:%M:%S')}{Colors.RESET}")
+                    print(f"{Colors.DIM}Check started {time.strftime('%Y-%m-%d %H:%M:%S')} (loop mode, Ctrl+C to stop){Colors.RESET}")
                     run_download_cycle(config, args)
                     print_stats(config)
 

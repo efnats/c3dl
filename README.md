@@ -160,7 +160,7 @@ sudo journalctl -fu c3dl
 - **Retry support**: Use `-r N` to retry failed downloads N times with exponential backoff
 - File sizes are verified against the feed – incomplete files are re-downloaded automatically
 - Colors are disabled automatically when output is piped (or use `--no-color`)
-- In loop mode the screen is cleared before each check (only on a terminal); use `--no-clear` to keep the history
+- In loop mode the screen is cleared before every check, including the first (only on a terminal); use `--no-clear` to keep the history
 - Use `--clean-partial` to remove all `.part` files and start fresh
 - Use `--no-cleanup` to disable automatic cleanup of relives and duplicates
 - **Notifications**: Use `--ntfy URL` to get one push notification per cycle with the newly downloaded talks (not sent in `--dry-run` mode)
