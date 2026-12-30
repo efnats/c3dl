@@ -146,7 +146,9 @@ sudo journalctl -fu c3dl
 
 ## Notes
 
-- **Releases** are fetched from the podcast feed at `media.ccc.de/c/{congress}/podcast/{format}.xml`
+- **Releases** are fetched from the media.ccc.de API (`api.media.ccc.de/public/conferences/{congress}`). Per talk c3dl picks the **multi-language master** (one file with all audio tracks: original plus translations) if one exists, otherwise the file in the **original language**. Single-language translations are never downloaded; if only those are published so far, the talk is skipped until the original or the master appears.
+- Which version was downloaded is remembered in `{congress}/.c3dl-releases.json`. When a better version shows up later (e.g. the master after the original), the file is replaced. The old file is moved to `{congress}/.replaced/`, never deleted.
+- Files from earlier runs without that state are checked with `ffprobe` (audio track languages, optional); without ffprobe they are kept as they are.
 - **Relive streams** are fetched from `streaming.media.ccc.de/{congress}/relive`
 - Relive streams are available during and shortly after the congress (faster, but only MP4)
 - Releases are post-processed and uploaded over the following weeks/months (multiple quality options)

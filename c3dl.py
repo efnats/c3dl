@@ -18,7 +18,9 @@ import argparse
 import difflib
 import os
 import re
+import json
 import shutil
+import subprocess
 import sys
 import time
 from dataclasses import dataclass, field
@@ -101,6 +103,18 @@ class Config:
     @property
     def relive_cdn_base(self) -> str:
         return f"https://cdn.c3voc.de/relive/{self.congress}"
+
+    @property
+    def releases_api_url(self) -> str:
+        return f"https://api.media.ccc.de/public/conferences/{self.congress}"
+
+    @property
+    def state_file(self) -> Path:
+        return self.base_dir / self.congress / ".c3dl-releases.json"
+
+    @property
+    def replaced_dir(self) -> Path:
+        return self.base_dir / self.congress / ".replaced"
 
     @property
     def releases_rss_url(self) -> str:
@@ -473,119 +487,200 @@ def notify_new_files(config: Config) -> None:
     notify(config, title, "\n".join(lines))
 
 
-def download_releases(config: Config) -> int:
+# API filter per quality preset: (mime type, high_quality or None = any)
+API_FORMATS = {
+    "hd":      ("video/mp4",  True),
+    "sd":      ("video/mp4",  False),
+    "webm":    ("video/webm", True),
+    "webm-sd": ("video/webm", False),
+    "mp3":     ("audio/mpeg", None),
+    "opus":    ("audio/opus", None),
+}
+
+
+def choose_recording(event: dict, quality: str) -> Optional[dict]:
     """
-    Download finalized releases from media.ccc.de podcast feed
-    
+    Pick the best recording of an event for the quality preset:
+    1. the multi-language master (all audio tracks) that contains the original language
+    2. otherwise the recording in the original language
+    3. otherwise (no original-language file published yet) None, so we wait
+    """
+    mime, hq = API_FORMATS[quality]
+    cands = [r for r in event.get("recordings", [])
+             if r.get("mime_type") == mime and (hq is None or bool(r.get("high_quality")) == hq)
+             and "slides" not in (r.get("folder") or "") and r.get("recording_url")]
+    if not cands:
+        return None
+    orig = (event.get("original_language") or "").split("-")[0]
+    langs = lambda r: (r.get("language") or "").split("-")
+    masters = [r for r in cands if len(langs(r)) > 1 and (not orig or orig in langs(r))]
+    if masters:
+        return max(masters, key=lambda r: len(langs(r)))
+    if orig:
+        exact = [r for r in cands if langs(r) == [orig]]
+        return exact[0] if exact else None
+    return cands[0]
+
+
+def audio_languages(path: Path) -> Optional[list]:
+    """Audio track languages of a media file via ffprobe (None if ffprobe is unavailable)"""
+    if not shutil.which("ffprobe"):
+        return None
+    try:
+        out = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries",
+                              "stream_tags=language", "-of", "csv=p=0", str(path)],
+                             capture_output=True, text=True, timeout=60).stdout
+        return [l.strip() for l in out.split() if l.strip()]
+    except Exception:
+        return None
+
+
+def load_state(config: Config) -> dict:
+    try:
+        return json.loads(config.state_file.read_text())
+    except Exception:
+        return {}
+
+
+def save_state(config: Config, state: dict):
+    tmp = config.state_file.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state, indent=1, ensure_ascii=False))
+    tmp.replace(config.state_file)
+
+
+def move_aside(config: Config, path: Path) -> Path:
+    """Move a file we are about to replace into {congress}/.replaced/ instead of deleting it"""
+    config.replaced_dir.mkdir(parents=True, exist_ok=True)
+    target = config.replaced_dir / path.name
+    n = 2
+    while target.exists():
+        target = config.replaced_dir / f"{path.stem}-{n}{path.suffix}"
+        n += 1
+    shutil.move(str(path), str(target))
+    return target
+
+
+def download_releases(config: Config, dry_run: bool = False) -> int:
+    """
+    Download finalized releases via the media.ccc.de API.
+
+    Per talk the multi-language master (all audio tracks) is preferred, otherwise the
+    original-language file. Files from earlier runs that are a different version
+    (e.g. only a translation) are moved to {congress}/.replaced/ and replaced.
     Returns number of newly downloaded files.
     """
     print(f"{Colors.BOLD}Fetching {config.congress} releases...{Colors.RESET}")
     downloaded = 0
+    ext = config.file_extension
 
     try:
-        response = requests.get(config.releases_rss_url, timeout=30)
+        response = requests.get(config.releases_api_url, timeout=30)
+        if response.status_code == 404:
+            print(f"{Colors.YELLOW}No releases found for {config.congress}{Colors.RESET}")
+            return 0
         response.raise_for_status()
-        soup = BeautifulSoup(response.content, 'xml')
-
-        # Find all items in the podcast feed
-        items = soup.find_all('item')
-
-        if not items:
+        events = response.json().get("events", [])
+        if not events:
             print(f"{Colors.YELLOW}No releases found for {config.congress}{Colors.RESET}")
             return 0
 
-        # Build list of downloads with size info
+        state = load_state(config)
         downloads = []
         already_have = 0
-        incomplete = 0
+        waiting = 0
+        replace = 0
 
-        for item in items:
-            title_tag = item.find('title')
-            enclosure = item.find('enclosure')
-
-            if not title_tag or not enclosure:
-                continue
-
-            title = title_tag.text.strip()
-            url = enclosure.get('url')
-            size = int(enclosure.get('length', 0))
-
-            if not url:
-                continue
-
-            # Create safe filename from title (handles byte limits for UTF-8)
-            filename = sanitize_filename(title, config.file_extension)
+        for ev in events:
+            guid = ev.get("guid")
+            st = state.get(guid, {})
+            title = f"{ev.get('title', '').strip()} ({config.congress})"
+            filename = sanitize_filename(title, ext)
             output_path = config.releases_dir / filename
 
-            if output_path.exists():
-                # Check file size matches expected size
-                actual_size = output_path.stat().st_size
-                if size > 0 and actual_size < size * 0.99:  # Allow 1% tolerance
-                    # File is incomplete, delete and re-download
-                    print(f"{Colors.YELLOW}⚠ Incomplete: {filename} ({format_size(actual_size)} / {format_size(size)}){Colors.RESET}")
-                    output_path.unlink()
-                    incomplete += 1
-                else:
+            # Only ask the API for details when the event changed since our last look
+            if st.get("updated_at") == ev.get("updated_at"):
+                if st.get("file") and (config.releases_dir / st["file"]).exists():
                     already_have += 1
                     continue
-            else:
-                # Check if a similar file exists (title might have been renamed upstream)
-                existing = find_existing_by_title(title, config.releases_dir, config.file_extension)
-                if existing:
-                    # Check file size to make sure it's complete
-                    actual_size = existing.stat().st_size
-                    if size > 0 and actual_size < size * 0.99:
-                        # Existing file is incomplete, delete and re-download with new name
-                        print(f"{Colors.YELLOW}⚠ Incomplete (renamed): {existing.name}{Colors.RESET}")
-                        existing.unlink()
-                        incomplete += 1
-                    elif len(filename) > len(existing.name):
-                        # New title is longer/more complete - rename
-                        print(f"{Colors.CYAN}↻ Renaming: {existing.name}{Colors.RESET}")
-                        print(f"{Colors.CYAN}        → {filename}{Colors.RESET}")
+                if st.get("waiting"):
+                    waiting += 1
+                    continue
+            try:
+                detail = requests.get(ev["url"], timeout=30).json()
+            except Exception as e:
+                print(f"{Colors.YELLOW}⚠ Could not fetch details for {title}: {e}{Colors.RESET}")
+                continue
+            rec = choose_recording(detail, config.quality)
+            if not rec:
+                state[guid] = dict(st, waiting=True, updated_at=ev.get("updated_at"))
+                waiting += 1
+                continue
+            want = rec["filename"]
+
+            existing = output_path if output_path.exists() else find_existing_by_title(title, config.releases_dir, ext)
+            if existing:
+                if st.get("recording") == want:
+                    match = True
+                elif st.get("recording"):
+                    match = False                       # we know it is another version (e.g. master now available)
+                else:
+                    # File from an earlier run without state: compare audio languages
+                    have = audio_languages(existing)
+                    match = have is None or sorted(have) == sorted((rec.get("language") or "").split("-"))
+                if match:
+                    if existing != output_path and len(filename) > len(existing.name):
                         existing.rename(output_path)
-                        already_have += 1
-                        continue
-                    else:
-                        # Existing title is same or longer - keep it
-                        already_have += 1
-                        continue
-            
-            # Check for existing .part file (can be resumed)
+                        existing = output_path
+                    state[guid] = dict(recording=want, language=rec.get("language"), file=existing.name, updated_at=ev.get("updated_at"))
+                    already_have += 1
+                    continue
+                replace += 1
+                downloads.append(dict(title=title, url=rec["recording_url"], filename=filename, output_path=output_path,
+                                      size=(rec.get("size") or 0) * 1024 * 1024, language=rec.get("language"),
+                                      guid=guid, want=want, updated_at=ev.get("updated_at"), old=existing))
+                continue
+
+            # A .part from an earlier run may belong to a different version: only resume if it is ours
             part_path = output_path.with_suffix(output_path.suffix + '.part')
-            resumable = part_path.exists()
+            if part_path.exists() and st.get("pending") != want and not dry_run:
+                moved = move_aside(config, part_path)
+                print(f"{Colors.DIM}  Moved partial download of another version aside: {moved.name}{Colors.RESET}")
+            downloads.append(dict(title=title, url=rec["recording_url"], filename=filename, output_path=output_path,
+                                  size=(rec.get("size") or 0) * 1024 * 1024, language=rec.get("language"),
+                                  guid=guid, want=want, updated_at=ev.get("updated_at"), old=None))
 
-            downloads.append({
-                'title': title,
-                'url': url,
-                'filename': filename,
-                'output_path': output_path,
-                'size': size,
-                'resumable': resumable,
-            })
+        if not dry_run:
+            save_state(config, state)
 
-        # Print summary
-        total_items = already_have + len(downloads)
         total_size = sum(d['size'] for d in downloads)
-        resumable_count = sum(1 for d in downloads if d['resumable'])
-
-        print(f"Found {Colors.BOLD}{total_items}{Colors.RESET} release(s)")
+        print(f"Found {Colors.BOLD}{len(events)}{Colors.RESET} release(s)")
         print(f"  {Colors.GREEN}✓ Complete:{Colors.RESET} {already_have}")
-        if incomplete:
-            print(f"  {Colors.YELLOW}⚠ Incomplete:{Colors.RESET} {incomplete} (will re-download)")
-        remaining_msg = f"{len(downloads)} file(s) ({Colors.YELLOW}{format_size(total_size)}{Colors.RESET})"
-        if resumable_count:
-            remaining_msg += f" {Colors.CYAN}({resumable_count} resumable){Colors.RESET}"
-        print(f"  {Colors.CYAN}↓ Remaining:{Colors.RESET} {remaining_msg}")
+        if waiting:
+            print(f"  {Colors.DIM}… Not yet in {config.quality_description} / original language: {waiting}{Colors.RESET}")
+        if replace:
+            print(f"  {Colors.YELLOW}↻ Better version available (will replace):{Colors.RESET} {replace}")
+        print(f"  {Colors.CYAN}↓ Remaining:{Colors.RESET} {len(downloads)} file(s) (~{Colors.YELLOW}{format_size(total_size)}{Colors.RESET})")
 
-        if not downloads:
+        if not downloads or dry_run:
+            for dl in downloads if dry_run else []:
+                print(f"  {Colors.DIM}would download [{dl['language']}] {dl['title']}{' (replaces ' + dl['old'].name + ')' if dl['old'] else ''}{Colors.RESET}")
             return 0
 
-        # Download missing files
         for i, dl in enumerate(downloads, 1):
-            print(f"\n{Colors.BOLD}[{i}/{len(downloads)}]{Colors.RESET} {dl['title']}")
-
-            if download_file(dl['url'], dl['output_path'], dl['filename'], dl['size'], config.retries + 1):
+            print(f"\n{Colors.BOLD}[{i}/{len(downloads)}]{Colors.RESET} [{dl['language']}] {dl['title']}")
+            state.setdefault(dl['guid'], {})["pending"] = dl['want']
+            save_state(config, state)
+            target = dl['output_path']
+            if dl['old'] is not None:
+                # download next to the old file first, swap only when complete
+                target = dl['output_path'].with_name(dl['output_path'].stem + ".new" + dl['output_path'].suffix)
+            if download_file(dl['url'], target, dl['filename'], 0, config.retries + 1):
+                if dl['old'] is not None:
+                    moved = move_aside(config, dl['old'])
+                    target.rename(dl['output_path'])
+                    print(f"{Colors.DIM}  Old version moved to {moved.relative_to(config.base_dir)}{Colors.RESET}")
+                state[dl['guid']] = dict(recording=dl['want'], language=dl['language'], file=dl['filename'], updated_at=dl['updated_at'])
+                save_state(config, state)
                 downloaded += 1
                 config.new_files.append(("release", dl['title']))
 
@@ -923,7 +1018,7 @@ def run_download_cycle(config: Config, args: argparse.Namespace) -> int:
 
     if not args.relive_only:
         print_separator()
-        total += download_releases(config)
+        total += download_releases(config, args.dry_run)
         
         # Clean up relive files that now have releases (unless disabled)
         if not args.no_cleanup:
@@ -945,7 +1040,7 @@ def print_header(config: Config):
     print(f"{Colors.BOLD}Output:{Colors.RESET}     {config.base_dir}")
     print(f"{Colors.DIM}Relive:     {config.relive_dir}{Colors.RESET}")
     print(f"{Colors.DIM}Releases:   {config.releases_dir}{Colors.RESET}")
-    print(f"{Colors.DIM}Feed:       {config.releases_rss_url}{Colors.RESET}")
+    print(f"{Colors.DIM}API:        {config.releases_api_url}{Colors.RESET}")
     if config.ntfy_url:
         print(f"{Colors.DIM}ntfy:       {config.ntfy_url}{' (with token)' if config.ntfy_token else ''}{Colors.RESET}")
     print()
